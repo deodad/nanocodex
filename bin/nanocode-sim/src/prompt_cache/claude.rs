@@ -2201,6 +2201,128 @@ fn check_subscription_compaction_effort(
     Ok(())
 }
 
+fn check_compaction_places_system_notes(
+    seed: u64,
+    stats: &mut PromptCacheStats,
+    digest: &mut u64,
+) -> Result<(), String> {
+    const MODEL: &str = "claude-haiku-5-5";
+    let clock = Clock::new();
+
+    let wires = run_sync(seed, "claude_compaction_system_note", &clock, {
+        let clock = Arc::clone(&clock);
+        async move {
+            let calls = Arc::new(AtomicU64::new(0));
+            let transport = MockTransport::dynamic(&clock, move |idx, req| {
+                let parsed: Value = serde_json::from_str(&req.body).unwrap_or(Value::Null);
+                if parsed.get("compaction").is_some() {
+                    return ScriptedReply::Sse {
+                        status: 400,
+                        body: json!({
+                            "type": "error",
+                            "error": {
+                                "type": "invalid_request_error",
+                                "message": "compaction parameter is not supported"
+                            }
+                        })
+                        .to_string(),
+                    };
+                }
+                let body = match calls.fetch_add(1, Ordering::AcqRel) {
+                    0 => sse_tool_use("msg_cn_1", MODEL, None, "toolu_cn", "note", &json!({}))
+                        .replace("\"input_tokens\":180", "\"input_tokens\":18500"),
+                    1 => sse_text(
+                        "msg_cn_compact",
+                        MODEL,
+                        "<summary>compacted history</summary>",
+                        18_600,
+                        40,
+                    ),
+                    _ => sse_text(&format!("msg_cn_{idx}"), MODEL, "cn_ok", 600, 20),
+                };
+                ScriptedReply::Sse { status: 200, body }
+            });
+
+            let def = ToolDefinition {
+                name: "note".into(),
+                description: "returns a note".into(),
+                input_schema: json!({ "type": "object" }).into(),
+                strict: None,
+                defer_loading: false,
+                cache_control: None,
+            };
+            let (agent, _events) = Claude::builder(
+                sim_client(Arc::clone(&transport), "http://claude.sim")?,
+                MODEL,
+            )
+            .thinking(Thinking::High)
+            .map_err(|err| format!("thinking high: {err}"))?
+            .upstream_context()
+            .context_window_tokens(20_000)
+            .auto_compact_window_tokens(10_000)
+            .tools_factory(move |_| {
+                Ok(ClaudeTools::new().tool_with_context(
+                    def.clone(),
+                    move |_input: Value, _inv| async move {
+                        Ok(ClaudeToolReply::success(ToolResultContent::Text(
+                            "noted".to_owned(),
+                        )))
+                    },
+                ))
+            })
+            .build()
+            .map_err(|err| format!("build compaction system note agent: {err}"))?;
+
+            run_prompt(&agent, PromptRequest::new(format!("cn1-{seed}"))).await?;
+            Ok(transport.captured())
+        }
+    })?;
+
+    let mut covered = false;
+    for wire in &wires {
+        let request = parse_wire(&wire.body, "cn_req")?;
+        let messages = request
+            .get("messages")
+            .and_then(Value::as_array)
+            .ok_or_else(|| "claude_compaction_system_note: missing messages".to_owned())?;
+        let role = |message: &Value| {
+            message
+                .get("role")
+                .and_then(Value::as_str)
+                .map(str::to_owned)
+        };
+        let is_note = |message: &Value| {
+            role(message).as_deref() == Some("system") && message.get("output_config").is_none()
+        };
+        for (at, _) in messages.iter().enumerate().filter(|(_, m)| is_note(m)) {
+            let next = messages[at + 1..]
+                .iter()
+                .find(|next| role(next).as_deref() != Some("system"));
+            if next.is_some_and(|next| role(next).as_deref() == Some("user")) {
+                return Err(format!(
+                    "claude_system_note_stops_at_effort_update: messages.{at} is a system note before a user message"
+                ));
+            }
+        }
+        covered |= request.get("compaction").is_none()
+            && messages
+                .iter()
+                .any(|m| m.pointer("/output_config/effort").and_then(Value::as_str) == Some("low"))
+            && messages.last().is_some_and(is_note);
+    }
+    if !covered {
+        return Err(format!(
+            "claude_compaction_system_note: no prompt-based compaction request carried a trailing system note and an effort update (captured {} requests)",
+            wires.len()
+        ));
+    }
+
+    record_wires(digest, &wires);
+    stats.claude_checks += 1;
+    stats.compactions += 1;
+    Ok(())
+}
+
 // 13b. claude_compaction_drops_steer (CompactionDropsSteer)
 fn check_compaction_keeps_steer(
     seed: u64,
@@ -2961,6 +3083,7 @@ pub fn run(
     check_openai_fork_cache_key(seed, stats, digest)?;
     check_compaction_effort_updates(seed, stats, digest)?;
     check_subscription_compaction_effort(seed, stats, digest)?;
+    check_compaction_places_system_notes(seed, stats, digest)?;
     check_compaction_keeps_steer(seed, stats, digest)?;
     check_compaction_cached_media(seed, stats, digest)?;
     check_tool_schema_canonicalization(seed, stats, digest)?;
