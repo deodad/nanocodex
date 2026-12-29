@@ -2201,6 +2201,38 @@ fn check_subscription_compaction_effort(
     Ok(())
 }
 
+fn is_system_note(message: &Value) -> bool {
+    message.get("role").and_then(Value::as_str) == Some("system")
+        && message.get("output_config").is_none()
+}
+
+fn inline_effort(messages: &[Value], effort: &str) -> bool {
+    messages.iter().any(|message| {
+        message
+            .pointer("/output_config/effort")
+            .and_then(Value::as_str)
+            == Some(effort)
+    })
+}
+
+fn check_system_note_places<'a>(request: &'a Value, mutation: &str) -> Result<&'a [Value], String> {
+    let messages = request
+        .get("messages")
+        .and_then(Value::as_array)
+        .ok_or_else(|| format!("{mutation}: missing messages"))?;
+    for (at, pair) in messages.windows(2).enumerate() {
+        if is_system_note(&pair[0])
+            && !is_system_note(&pair[1])
+            && pair[1].get("role").and_then(Value::as_str) != Some("assistant")
+        {
+            return Err(format!(
+                "{mutation}: messages.{at} is a system note before a user message or an effort update"
+            ));
+        }
+    }
+    Ok(messages)
+}
+
 fn check_compaction_places_system_notes(
     seed: u64,
     stats: &mut PromptCacheStats,
@@ -2281,34 +2313,11 @@ fn check_compaction_places_system_notes(
     let mut covered = false;
     for wire in &wires {
         let request = parse_wire(&wire.body, "cn_req")?;
-        let messages = request
-            .get("messages")
-            .and_then(Value::as_array)
-            .ok_or_else(|| "claude_compaction_system_note: missing messages".to_owned())?;
-        let role = |message: &Value| {
-            message
-                .get("role")
-                .and_then(Value::as_str)
-                .map(str::to_owned)
-        };
-        let is_note = |message: &Value| {
-            role(message).as_deref() == Some("system") && message.get("output_config").is_none()
-        };
-        for (at, _) in messages.iter().enumerate().filter(|(_, m)| is_note(m)) {
-            let next = messages[at + 1..]
-                .iter()
-                .find(|next| role(next).as_deref() != Some("system"));
-            if next.is_some_and(|next| role(next).as_deref() == Some("user")) {
-                return Err(format!(
-                    "claude_system_note_stops_at_effort_update: messages.{at} is a system note before a user message"
-                ));
-            }
-        }
+        let messages =
+            check_system_note_places(&request, "claude_system_note_stops_at_effort_update")?;
         covered |= request.get("compaction").is_none()
-            && messages
-                .iter()
-                .any(|m| m.pointer("/output_config/effort").and_then(Value::as_str) == Some("low"))
-            && messages.last().is_some_and(is_note);
+            && inline_effort(messages, "low")
+            && messages.last().is_some_and(is_system_note);
     }
     if !covered {
         return Err(format!(
@@ -2320,6 +2329,106 @@ fn check_compaction_places_system_notes(
     record_wires(digest, &wires);
     stats.claude_checks += 1;
     stats.compactions += 1;
+    Ok(())
+}
+
+fn check_appended_system_notes(
+    seed: u64,
+    stats: &mut PromptCacheStats,
+    digest: &mut u64,
+) -> Result<(), String> {
+    const MODEL: &str = "claude-haiku-5-5";
+    let clock = Clock::new();
+
+    let wires = run_sync(seed, "claude_appended_system_note", &clock, {
+        let clock = Arc::clone(&clock);
+        async move {
+            let transport = MockTransport::dynamic(&clock, |idx, _req| ScriptedReply::Sse {
+                status: 200,
+                body: match idx {
+                    0 => sse_tool_use("msg_an_1", MODEL, None, "toolu_an", "hold", &json!({})),
+                    _ => sse_text(&format!("msg_an_{idx}"), MODEL, "an_ok", 600, 20),
+                },
+            });
+
+            let entered = Arc::new(nanocode_sync::Signal::new());
+            let release = Arc::new(nanocode_sync::Signal::new());
+            let def = ToolDefinition {
+                name: "hold".into(),
+                description: "waits until released".into(),
+                input_schema: json!({ "type": "object" }).into(),
+                strict: None,
+                defer_loading: false,
+                cache_control: None,
+            };
+            let (agent, _events) = Claude::builder(
+                sim_client(Arc::clone(&transport), "http://claude.sim")?,
+                MODEL,
+            )
+            .thinking(Thinking::High)
+            .map_err(|err| format!("thinking high: {err}"))?
+            .upstream_context()
+            .low_effort_rounds(true)
+            .tools_factory({
+                let entered = Arc::clone(&entered);
+                let release = Arc::clone(&release);
+                move |_| {
+                    let entered = Arc::clone(&entered);
+                    let release = Arc::clone(&release);
+                    Ok(ClaudeTools::new().tool_with_context(
+                        def.clone(),
+                        move |_input: Value, _inv| {
+                            let entered = Arc::clone(&entered);
+                            let release = Arc::clone(&release);
+                            async move {
+                                entered.fire();
+                                release.wait().await;
+                                Ok(ClaudeToolReply::success(ToolResultContent::Text(
+                                    "held".to_owned(),
+                                )))
+                            }
+                        },
+                    ))
+                }
+            })
+            .build()
+            .map_err(|err| format!("build appended system note agent: {err}"))?;
+
+            let turn = agent
+                .prompt(PromptRequest::new(format!("an1-{seed}")))
+                .await
+                .map_err(|err| format!("prompt submit failed: {err}"))?;
+            entered.wait().await;
+            agent
+                .set_thinking(Thinking::Medium)
+                .await
+                .map_err(|err| format!("set_thinking medium: {err}"))?;
+            release.fire();
+            turn.result()
+                .await
+                .map_err(|err| format!("prompt turn failed: {err}"))?;
+            Ok(transport.captured())
+        }
+    })?;
+
+    let mut covered = false;
+    for wire in &wires {
+        let request = parse_wire(&wire.body, "an_req")?;
+        let messages = check_system_note_places(
+            &request,
+            "claude_appended_system_note_stops_at_effort_update",
+        )?;
+        covered |= inline_effort(messages, "medium") && messages.last().is_some_and(is_system_note);
+    }
+    if !covered {
+        return Err(format!(
+            "claude_appended_system_note: no request after the tool round carried a trailing system note and an effort update (captured {} requests)",
+            wires.len()
+        ));
+    }
+
+    record_wires(digest, &wires);
+    stats.claude_checks += 1;
     Ok(())
 }
 
@@ -3332,6 +3441,7 @@ pub fn run(
     check_compaction_effort_updates(seed, stats, digest)?;
     check_subscription_compaction_effort(seed, stats, digest)?;
     check_compaction_places_system_notes(seed, stats, digest)?;
+    check_appended_system_notes(seed, stats, digest)?;
     check_compaction_keeps_steer(seed, stats, digest)?;
     check_compaction_cached_media(seed, stats, digest)?;
     check_tool_schema_canonicalization(seed, stats, digest)?;

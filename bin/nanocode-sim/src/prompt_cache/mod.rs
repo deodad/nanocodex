@@ -43,6 +43,7 @@ pub enum PromptCacheMutation {
     ClaudeCompactionDropsEffortUpdates,
     ClaudeCompactionLowersTopLevelEffort,
     ClaudeSystemNoteStopsAtEffortUpdate,
+    ClaudeAppendedSystemNoteStopsAtEffortUpdate,
     ClaudeCompactionDropsSteer,
     ClaudeCompactionRewritesCachedMedia,
     ClaudeCompactionDropsInstructions,
@@ -135,6 +136,7 @@ impl PromptCacheMutation {
         Self::ClaudeCompactionDropsEffortUpdates,
         Self::ClaudeCompactionLowersTopLevelEffort,
         Self::ClaudeSystemNoteStopsAtEffortUpdate,
+        Self::ClaudeAppendedSystemNoteStopsAtEffortUpdate,
         Self::ClaudeCompactionDropsSteer,
         Self::ClaudeCompactionRewritesCachedMedia,
         Self::ClaudeCompactionDropsInstructions,
@@ -240,6 +242,9 @@ impl PromptCacheMutation {
             }
             Self::ClaudeSystemNoteStopsAtEffortUpdate => {
                 "claude_system_note_stops_at_effort_update"
+            }
+            Self::ClaudeAppendedSystemNoteStopsAtEffortUpdate => {
+                "claude_appended_system_note_stops_at_effort_update"
             }
             Self::ClaudeCompactionDropsSteer => "claude_compaction_drops_steer",
             Self::ClaudeCompactionRewritesCachedMedia => "claude_compaction_rewrites_cached_media",
@@ -457,6 +462,11 @@ impl PromptCacheMutation {
             Self::ClaudeSystemNoteStopsAtEffortUpdate => {
                 nanocode::claude::sim::mutate(
                     nanocode::claude::sim::Mutation::SystemNoteStopsAtEffortUpdate,
+                );
+            }
+            Self::ClaudeAppendedSystemNoteStopsAtEffortUpdate => {
+                nanocode::claude::sim::mutate(
+                    nanocode::claude::sim::Mutation::AppendedSystemNoteStopsAtEffortUpdate,
                 );
             }
             Self::ClaudeCompactionRewritesCachedMedia => {

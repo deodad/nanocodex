@@ -3800,25 +3800,30 @@ fn wire_messages_into(
     }
     let changes =
         |message: &HistoryMessage| message.role() == Role::System && !message.is_effort_update();
-    let passes = |message: &HistoryMessage| {
-        message.role() == Role::User
-            || (message.is_effort_update()
-                && !crate::sim::mutated(crate::sim::Mutation::SystemNoteStopsAtEffortUpdate))
-    };
     for index in (0..sent.len().saturating_sub(1)).rev() {
         let mut at = index;
-        while at + 1 < sent.len() && changes(&sent[at]) && passes(&sent[at + 1]) {
+        while at + 1 < sent.len()
+            && changes(&sent[at])
+            && precedes_system_notes(
+                &sent[at + 1],
+                crate::sim::Mutation::SystemNoteStopsAtEffortUpdate,
+            )
+        {
             sent.swap(at, at + 1);
             at += 1;
         }
     }
 }
 
+fn precedes_system_notes(message: &HistoryMessage, stopped: crate::sim::Mutation) -> bool {
+    message.role() == Role::User || (message.is_effort_update() && !crate::sim::mutated(stopped))
+}
+
 fn place_appended(sent: &mut history::History, message: HistoryMessage) -> usize {
-    let run = if message.role() == Role::User
-        || (message.is_effort_update()
-            && !crate::sim::mutated(crate::sim::Mutation::SystemNoteStopsAtEffortUpdate))
-    {
+    let run = if precedes_system_notes(
+        &message,
+        crate::sim::Mutation::AppendedSystemNoteStopsAtEffortUpdate,
+    ) {
         sent.iter()
             .rev()
             .take_while(|sent| sent.role() == Role::System && !sent.is_effort_update())

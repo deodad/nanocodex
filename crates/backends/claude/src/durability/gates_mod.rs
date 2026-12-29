@@ -36,7 +36,7 @@ pub(crate) mod v7;
 pub use extract::ClaudeExtract;
 pub use facts::ClaudeFacts;
 #[cfg(not(target_family = "wasm"))]
-pub use fold::check_spliced_wire_body_literal;
+pub use fold::{check_spliced_wire_body_literal, check_spliced_wire_system_notes};
 pub use fold::{ClaudeCourse, ClaudeDecision, ClaudeFold};
 pub(crate) use fold::{ColdBlock, Rendering, Restored, RestoredMessage, Standing};
 pub(crate) use fold::{tool_output, tool_output_raw};

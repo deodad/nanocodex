@@ -107,6 +107,8 @@ pub enum Mutation {
     CompactionDropsEffortUpdates,
     CompactionLowersTopLevelEffort,
     SystemNoteStopsAtEffortUpdate,
+    AppendedSystemNoteStopsAtEffortUpdate,
+    SplicedSystemNoteStopsAtEffortUpdate,
     CompactionRewritesCachedMedia,
     CompactionDropsInstructions,
     ToolSchemaKeysUncanonicalized,

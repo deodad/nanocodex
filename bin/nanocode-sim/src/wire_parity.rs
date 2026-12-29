@@ -55,6 +55,7 @@ pub enum WireParityMutation {
     CollidePrefixKey,
     CompactionForgetsState,
     DeclineSplicedReplay,
+    SplicedSystemNoteStopsAtEffortUpdate,
     IgnoreExplicitFiveMinuteTtl,
     MissingGitStatusContext,
     MissingMidConvSystemBeta,
@@ -117,6 +118,7 @@ impl WireParityMutation {
         Self::CollidePrefixKey,
         Self::CompactionForgetsState,
         Self::DeclineSplicedReplay,
+        Self::SplicedSystemNoteStopsAtEffortUpdate,
         Self::IgnoreExplicitFiveMinuteTtl,
         Self::MissingGitStatusContext,
         Self::MissingMidConvSystemBeta,
@@ -180,6 +182,9 @@ impl WireParityMutation {
             "collide_prefix_key" => Some(Self::CollidePrefixKey),
             "compaction_forgets_state" => Some(Self::CompactionForgetsState),
             "decline_spliced_replay" => Some(Self::DeclineSplicedReplay),
+            "spliced_system_note_stops_at_effort_update" => {
+                Some(Self::SplicedSystemNoteStopsAtEffortUpdate)
+            }
             "ignore_explicit_5m_ttl" => Some(Self::IgnoreExplicitFiveMinuteTtl),
             "missing_git_status_context" => Some(Self::MissingGitStatusContext),
             "missing_mid_conv_system_beta" => Some(Self::MissingMidConvSystemBeta),
@@ -247,6 +252,9 @@ impl WireParityMutation {
             Self::CollidePrefixKey => "collide_prefix_key",
             Self::CompactionForgetsState => "compaction_forgets_state",
             Self::DeclineSplicedReplay => "decline_spliced_replay",
+            Self::SplicedSystemNoteStopsAtEffortUpdate => {
+                "spliced_system_note_stops_at_effort_update"
+            }
             Self::IgnoreExplicitFiveMinuteTtl => "ignore_explicit_5m_ttl",
             Self::MissingGitStatusContext => "missing_git_status_context",
             Self::MissingMidConvSystemBeta => "missing_mid_conv_system_beta",
@@ -1087,6 +1095,12 @@ fn check_extended_parity(
     if !spliced_json.contains("cache_control") {
         return Err("spliced wire_body dropped literal text".to_owned());
     }
+    if mutation == WireParityMutation::SplicedSystemNoteStopsAtEffortUpdate {
+        claude_sim::mutate(claude_sim::Mutation::SplicedSystemNoteStopsAtEffortUpdate);
+    }
+    let notes = nanocode::claude::durability::check_spliced_wire_system_notes();
+    claude_sim::mutate(claude_sim::Mutation::None);
+    notes?;
     let _ = rng;
     let elapsed_secs = 360 + (seed % 600);
     let (explicit_5m_outlived, cold_resume_outlived) =
