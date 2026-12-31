@@ -1077,11 +1077,45 @@ pub(crate) async fn reopened_facts(
                 .await;
         }
     }
-    for sent in tree
-        .undelivered()
-        .filter(|_| resume)
-        .filter(|_| !crate::sim::mutated(crate::sim::Mutation::FactsReopenForgetsSends))
-    {
+    let mut sends: Vec<&crate::facts::Sent> =
+        tree.sends.iter().filter(|sent| sent.acknowledged).collect();
+    sends.sort_by(|left, right| {
+        left.id
+            .is_none()
+            .cmp(&right.id.is_none())
+            .then_with(|| left.id.cmp(&right.id))
+            .then_with(|| left.parent.cmp(&right.parent))
+            .then_with(|| left.call.cmp(&right.call))
+    });
+    for sent in sends {
+        if tree.is_delivered(&sent.parent, &sent.call) {
+            if let Some(id) = sent.id
+                && let Ok(SendMessageTask {
+                    agent_id,
+                    message,
+                    priority,
+                    purpose,
+                    in_reply_to,
+                }) = serde_json::from_slice(&sent.input)
+            {
+                registry
+                    .restore_fact_message(
+                        &sent.parent,
+                        id,
+                        sent.thread_id,
+                        agent_id,
+                        priority,
+                        purpose,
+                        in_reply_to,
+                        message,
+                    )
+                    .await;
+            }
+            continue;
+        }
+        if !resume || crate::sim::mutated(crate::sim::Mutation::FactsReopenForgetsSends) {
+            continue;
+        }
         let SendMessageTask {
             agent_id,
             message,
@@ -1093,8 +1127,9 @@ pub(crate) async fn reopened_facts(
             .resend_message(
                 &sent.parent,
                 &sent.call,
-                sent.id
-                    .filter(|_| !crate::sim::mutated(crate::sim::Mutation::FactsRedeliveryRenumbered)),
+                sent.id.filter(|_| {
+                    !crate::sim::mutated(crate::sim::Mutation::FactsRedeliveryRenumbered)
+                }),
                 agent_id,
                 priority,
                 purpose,

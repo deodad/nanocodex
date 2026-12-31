@@ -90,6 +90,8 @@ struct Receipt {
 #[derive(Deserialize)]
 struct Posted {
     message_id: crate::MessageId,
+    #[serde(default)]
+    thread_id: Option<crate::ThreadId>,
 }
 
 #[derive(Deserialize)]
@@ -145,6 +147,7 @@ pub struct Sent {
     pub input: Vec<u8>,
     pub acknowledged: bool,
     pub id: Option<crate::MessageId>,
+    pub thread_id: Option<crate::ThreadId>,
 }
 
 #[derive(Clone, Debug, Default, Eq, PartialEq)]
@@ -162,6 +165,10 @@ impl Tree {
         self.delivered
             .iter()
             .any(|(_, sender, id)| sender == from && id == call)
+    }
+
+    pub fn is_delivered(&self, from: &str, call: &str) -> bool {
+        self.holds(from, call)
     }
 
     pub fn undelivered(&self) -> impl Iterator<Item = &Sent> {
@@ -575,7 +582,7 @@ struct Session {
     spawns: Vec<(String, Vec<u8>)>,
     reports: BTreeMap<String, AgentId>,
     sends: Vec<(String, Vec<u8>)>,
-    sent: BTreeMap<String, Option<crate::MessageId>>,
+    sent: BTreeMap<String, (Option<crate::MessageId>, Option<crate::ThreadId>)>,
     child: Option<ChildOf>,
     turns: BTreeSet<String>,
     dispatched: BTreeSet<String>,
@@ -640,13 +647,15 @@ impl Session {
         messages: &mut u64,
     ) -> Result<(), StoreError> {
         if self.sends.iter().any(|(id, _)| id == call) {
-            let posted = serde_json::from_slice::<Posted>(bytes)
-                .ok()
-                .map(|posted| posted.message_id);
-            if let Some(id) = posted {
-                *messages = (*messages).max(id.value());
+            if let Ok(posted) = serde_json::from_slice::<Posted>(bytes) {
+                *messages = (*messages).max(posted.message_id.value());
+                self.sent.insert(
+                    call.to_owned(),
+                    (Some(posted.message_id), posted.thread_id),
+                );
+            } else if mutated(Mutation::FactsRefusedSendReplayed) {
+                self.sent.insert(call.to_owned(), (None, None));
             }
-            self.sent.insert(call.to_owned(), posted);
         } else if self.spawns.iter().any(|(id, _)| id == call) {
             if let Ok(report) = serde_json::from_slice::<Report>(bytes) {
                 self.reports.insert(call.to_owned(), report.agent_id);
@@ -890,10 +899,12 @@ pub(crate) async fn rebuild_for(
     while let Some(parent) = parents.pop() {
         let session = session_of(logs, calls, probe, &parent, &mut tree).await?;
         for (call, input) in session.sends.into_iter().filter(|_| moved.is_none()) {
+            let (id, thread_id) = session.sent.get(&call).copied().unwrap_or((None, None));
             tree.sends.push(Sent {
                 parent: parent.clone(),
                 acknowledged: session.sent.contains_key(&call),
-                id: session.sent.get(&call).copied().flatten(),
+                id,
+                thread_id,
                 call,
                 input,
             });

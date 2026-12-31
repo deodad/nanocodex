@@ -953,6 +953,8 @@ default_table='
 1 canary_write_set_subagents_family_resolve_rereads_live canary:16 --scenario write_set --subject subagents --mutation subagents_family_resolve_rereads_live
 1 canary_write_set_subagents_family_resolve_locks_before_open canary:16 --scenario write_set --subject subagents --mutation subagents_family_resolve_locks_before_open
 1 canary_write_set_subagents_family_bind_mutates_inside_cas canary:16 --scenario write_set --subject subagents --mutation subagents_family_bind_mutates_inside_cas
+1 canary_write_set_subagents_refused_send_replayed canary:16 --scenario write_set --subject subagents --mutation subagents_refused_send_replayed
+1 canary_write_set_subagents_message_threads_skipped canary:16 --scenario write_set --subject subagents --mutation subagents_message_threads_skipped
 
 4 scope pass --scenario scope
 1 scope_twice pass --scenario scope --twice

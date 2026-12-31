@@ -76,9 +76,11 @@ pub enum Mutation {
     FamilyResolveLocksBeforeOpen,
     FamilyBindMutatesInsideCas,
     CompactionReadAsModelOut,
+    RefusedSendReplayed,
+    MessageThreadsSkipped,
 }
 
-pub const ALL: [Mutation; 31] = [
+pub const ALL: [Mutation; 33] = [
     Mutation::MessageUnkeyed,
     Mutation::SpawnUnprobed,
     Mutation::TreeFromResults,
@@ -110,6 +112,8 @@ pub const ALL: [Mutation; 31] = [
     Mutation::FamilyResolveLocksBeforeOpen,
     Mutation::FamilyBindMutatesInsideCas,
     Mutation::CompactionReadAsModelOut,
+    Mutation::RefusedSendReplayed,
+    Mutation::MessageThreadsSkipped,
 ];
 
 impl Mutation {
@@ -146,6 +150,8 @@ impl Mutation {
             Self::FamilyResolveLocksBeforeOpen => "subagents_family_resolve_locks_before_open",
             Self::FamilyBindMutatesInsideCas => "subagents_family_bind_mutates_inside_cas",
             Self::CompactionReadAsModelOut => "subagents_compaction_read_as_model_out",
+            Self::RefusedSendReplayed => "subagents_refused_send_replayed",
+            Self::MessageThreadsSkipped => "subagents_message_threads_skipped",
         }
     }
 
@@ -161,7 +167,9 @@ impl Mutation {
             | Self::FamilyResolveRereadsLive
             | Self::FamilyResolveLocksBeforeOpen
             | Self::FamilyBindMutatesInsideCas
-            | Self::CompactionReadAsModelOut => Invariant::D1,
+            | Self::CompactionReadAsModelOut
+            | Self::RefusedSendReplayed
+            | Self::MessageThreadsSkipped => Invariant::D1,
             Self::TurnUnlogged => Invariant::D1,
             Self::ChildUnkeyed => Invariant::D1,
             Self::ReopenRestarts | Self::ListingResumes | Self::ReopenByNumber => Invariant::D3,
@@ -203,6 +211,8 @@ impl Mutation {
             Self::ListingResumes => Crate::FactsListingResumes,
             Self::ReopenByNumber => Crate::FactsReopenByNumber,
             Self::CompactionReadAsModelOut => Crate::FactsCompactionReadAsModelOut,
+            Self::RefusedSendReplayed => Crate::FactsRefusedSendReplayed,
+            Self::MessageThreadsSkipped => Crate::FactsMessageThreadsSkipped,
             Self::ChildInMemory
             | Self::CodexChildInMemory
             | Self::UnlistedUsesDropped
@@ -309,6 +319,9 @@ pub const COVERAGE: &[&str] = &[
     "subagents_live_crash_after_spawn_record",
     "subagents_compacted_reopened",
     "subagents_mixed_family_extract",
+    "subagents_refused_send_reopen",
+    "subagents_in_reply_to_reopen",
+    "subagents_compacted_in_reply_to_reopen",
 ];
 
 const SCOPE: &str = "write-set-subagents";
@@ -680,6 +693,7 @@ struct World {
     covered: BTreeSet<&'static str>,
     headed: Vec<String>,
     turns: BTreeMap<String, String>,
+    next_message: u64,
 }
 
 struct Ctx<'a> {
@@ -1090,7 +1104,17 @@ impl Ctx<'_> {
                 }
                 None => self.deliver(to, call, sync, from).await?,
             }
-            self.result(from, call, json!({"state": "sent"})).await?;
+            let message_id = {
+                let mut world = self.world.borrow_mut();
+                world.next_message += 1;
+                world.next_message
+            };
+            self.result(
+                from,
+                call,
+                json!({"message_id": message_id, "thread_id": message_id, "state": "sent"}),
+            )
+            .await?;
         }
         self.drain().await
     }
@@ -1723,6 +1747,7 @@ fn scenario(run: &mut Run) -> Result<(), String> {
     live_scenario(run, &live_plan, Family::of(run.seed))?;
     live_scenario(run, &live_plan, Family::Gemini)?;
     compacted_scenario(run, &live_plan)?;
+    reopen_send_bugs_scenario(run, &live_plan)?;
     mixed::scenario(run, &live_plan)?;
     run.count("subagents_children", plan.agents.len() as u64);
     run.count("subagents_sends", plan.sends.len() as u64);
@@ -2553,6 +2578,21 @@ async fn drive_live(
             .copied()
             .ok_or_else(|| format!("{} targets a child with no agent id", send.call))
     };
+    let mut wave_zero_ids: BTreeMap<nanocode_subagents::AgentId, nanocode_subagents::MessageId> =
+        BTreeMap::new();
+    if let Some(tree) = tree {
+        for send in plan.sends.iter().filter(|send| !send.after) {
+            if let Ok(target_id) = to(send)
+                && let Some(id) = tree
+                    .sends
+                    .iter()
+                    .find(|sent| sent.parent == ROOT && sent.call == send.call)
+                    .and_then(|sent| sent.id)
+            {
+                wave_zero_ids.entry(target_id).or_insert(id);
+            }
+        }
+    }
     for after in [false, true] {
         let wave: Vec<&Send> = plan
             .sends
@@ -2567,11 +2607,19 @@ async fn drive_live(
         }
         let mut sends: Vec<Called<'_>> = Vec::with_capacity(wave.len());
         for send in &wave {
-            sends.push((
-                send.call.clone(),
-                SEND,
-                json!({"agent_id": to(send)?, "message": format!("message {}", send.call)}),
-            ));
+            let target_id = to(send)?;
+            let reply_to = after
+                .then(|| wave_zero_ids.get(&target_id).copied())
+                .flatten();
+            let input = match reply_to {
+                Some(in_reply_to) => json!({
+                    "agent_id": target_id,
+                    "message": format!("message {}", send.call),
+                    "in_reply_to": in_reply_to
+                }),
+                None => json!({"agent_id": target_id, "message": format!("message {}", send.call)}),
+            };
+            sends.push((send.call.clone(), SEND, input));
         }
         if wave.iter().any(|send| !done.uses.contains(&send.call)) {
             put_uses(facts, family, &sends).await?;
@@ -2580,6 +2628,10 @@ async fn drive_live(
             if done.results.contains(&send.call) {
                 continue;
             }
+            let target_id = to(send)?;
+            let reply_to = after
+                .then(|| wave_zero_ids.get(&target_id).copied())
+                .flatten();
             let recovered = tree.and_then(|tree| facts::recovered(tree, ROOT, SEND, &send.call));
             let redelivered = tree.is_some_and(|tree| {
                 tree.undelivered()
@@ -2587,23 +2639,26 @@ async fn drive_live(
             });
             let mut receipt = json!({"state": "sent"});
             if !matches!(recovered, Some(Recovered::Delivered)) && !redelivered {
-                receipt = live
+                let sent_receipt = live
                     .registry
                     .send_message(
                         ROOT,
                         Some(&send.call),
-                        to(send)?,
+                        target_id,
                         nanocode_subagents::MessagePriority::Deferred,
                         nanocode_subagents::MessagePurpose::Coordinate,
-                        None,
+                        reply_to,
                         format!("message {}", send.call),
                     )
                     .await
-                    .map_err(|error| format!("send {}: {error}", send.call))
-                    .and_then(|receipt| {
-                        serde_json::to_value(&receipt)
-                            .map_err(|error| format!("send {} receipt: {error}", send.call))
-                    })?;
+                    .map_err(|error| format!("send {}: {error}", send.call))?;
+                if !after {
+                    wave_zero_ids
+                        .entry(target_id)
+                        .or_insert(sent_receipt.message_id);
+                }
+                receipt = serde_json::to_value(&sent_receipt)
+                    .map_err(|error| format!("send {} receipt: {error}", send.call))?;
             }
             put_live(
                 facts,
@@ -4146,5 +4201,523 @@ fn compacted_scenario(run: &mut Run, plan: &Plan) -> Result<(), String> {
         )?;
     }
     run.cover("subagents_compacted_reopened");
+    Ok(())
+}
+
+async fn wait_child_settled(
+    memory: &MemoryGates,
+    state: &str,
+    expected_messages: usize,
+) -> Result<Durable, String> {
+    for _ in 0..LIVE_POLLS {
+        let log = durable(memory, state).await?;
+        if log.prompts > 0 && log.open == 0 && log.messages.len() >= expected_messages {
+            return Ok(log);
+        }
+        nanocode_platform::sleep(LIVE_POLL).await;
+    }
+    Err(format!(
+        "child {state} never settled with {expected_messages} messages"
+    ))
+}
+
+async fn finish_root_turn(facts: &GateFacts, family: Family) -> Result<(), String> {
+    let last = put_live(
+        facts,
+        ROOT,
+        Fact::ModelOut(ModelOut {
+            turn: ROOT_TURN.to_owned(),
+            response: Value::Inline(raw(&family.said("done"))?),
+            content: None,
+            duration_ns: None,
+            attempt: None,
+            replayed: false,
+            time_to_first_event_ns: None,
+            time_to_first_output_ns: None,
+        }),
+    )
+    .await?;
+    put_live(
+        facts,
+        ROOT,
+        Fact::Marker(Marker::Status {
+            turn: ROOT_TURN.to_owned(),
+            status: TurnStatus::Finished {
+                outcome: Outcome::Completed,
+                last,
+                result: raw(&json!({}))?,
+                cost_usd: None,
+            },
+        }),
+    )
+    .await
+    .map(drop)
+}
+
+async fn spawn_reopen_child(
+    memory: &Arc<MemoryGates>,
+    facts: &Arc<GateFacts>,
+    live: &Live,
+    family: Family,
+    spawn_call: &str,
+) -> Result<(nanocode_subagents::AgentId, String), String> {
+    let prompt = Input {
+        turn: ROOT_TURN.to_owned(),
+        kind: InputKind::Prompt,
+        value: raw(&json!("orchestrate"))?,
+        metadata: raw(&json!({}))?,
+        hand: None,
+        first: None,
+        session_id: None,
+        item_id: None,
+    };
+    put_live(facts, ROOT, stored(prompt)).await?;
+    let child_state = facts::child_state(ROOT, spawn_call);
+    let task = nanocode_subagents::AgentTask {
+        role: "role 1".to_owned(),
+        task: format!("{LIVE_TASK}1{LIVE_TASK_END}"),
+        output_schema: json!({}),
+    };
+    put_uses(
+        facts,
+        family,
+        &[(
+            spawn_call.to_owned(),
+            SPAWN,
+            json!({"role": task.role, "task": task.task, "output_schema": {}}),
+        )],
+    )
+    .await?;
+    let id =
+        nanocode_subagents::start_agent_called(&live.root, &live.registry, ROOT, task, spawn_call)
+            .await
+            .map_err(|error| format!("spawn {spawn_call}: {error}"))?
+            .agent_id;
+    put_live(
+        facts,
+        ROOT,
+        Fact::EffectResult(EffectResult {
+            call_id: spawn_call.to_owned(),
+            output: Value::Inline(wired_output(
+                &json!({"agent_id": id, "role": "role 1", "status": {"state": "running"}}),
+            )?),
+            duration_ns: None,
+            status: None,
+            structured_result: None,
+            tool: None,
+        }),
+    )
+    .await?;
+    wait_child_settled(memory, &child_state, 0).await?;
+    Ok((id, child_state))
+}
+
+async fn run_refused_send_reopen(seed: u64, family: Family, listed: bool) -> Result<(), String> {
+    let memory = Arc::new(MemoryGates::new());
+    let facts = compacted_facts(&memory, family, listed);
+    let answers = Answers::new(seed);
+    let live = open_live(&memory, Arc::clone(&facts), &answers, family, LIVE_MODEL).await?;
+    let (id, child_state) =
+        spawn_reopen_child(&memory, &facts, &live, family, "spawn-refused-1").await?;
+    let send_call = "send-refused-1";
+    put_uses(
+        &facts,
+        family,
+        &[(
+            send_call.to_owned(),
+            SEND,
+            json!({"agent_id": id, "message": "refused should never replay"}),
+        )],
+    )
+    .await?;
+    put_live(
+        &facts,
+        ROOT,
+        Fact::EffectResult(EffectResult {
+            call_id: send_call.to_owned(),
+            output: Value::Inline(raw(&json!({
+                "output": "agent 1 is closed and cannot receive messages",
+                "success": false
+            }))?),
+            duration_ns: None,
+            status: None,
+            structured_result: None,
+            tool: None,
+        }),
+    )
+    .await?;
+    finish_root_turn(&facts, family).await?;
+    live.control
+        .close_all(ROOT)
+        .await
+        .map_err(|error| format!("close refused-send tree: {error}"))?;
+    drop(live);
+    drop(facts);
+
+    let reopened_facts = compacted_facts(&memory, family, listed);
+    let tree = facts::rebuild(
+        &*reopened_facts,
+        &*nanocode::gates::gate_children(&reopened_facts).calls,
+        None,
+        ROOT,
+        false,
+    )
+    .await
+    .map_err(|error| format!("rebuild refused-send {family:?} tree: {error}"))?;
+    if tree.undelivered().any(|sent| sent.call == send_call) {
+        return Err(format!(
+            "refused send {send_call} without message_id rebuilt as undelivered ({family:?})"
+        ));
+    }
+    let resumed = Answers::new(seed);
+    let live2 = open_live(&memory, reopened_facts, &resumed, family, LIVE_MODEL).await?;
+    nanocode_subagents::reopen_facts(&live2.root, &live2.registry, ROOT)
+        .await
+        .map_err(|error| format!("reopen refused-send {family:?} tree: {error}"))?;
+    nanocode_platform::sleep(Duration::from_millis(50)).await;
+    let log = durable(&memory, &child_state).await?;
+    live2
+        .control
+        .close_all(ROOT)
+        .await
+        .map_err(|error| format!("close reopened refused-send tree: {error}"))?;
+    if !log.messages.is_empty() {
+        return Err(format!(
+            "refused send {send_call} was replayed to child ({} messages, {family:?})",
+            log.messages.len()
+        ));
+    }
+    Ok(())
+}
+
+async fn run_in_reply_to_reopen(seed: u64, family: Family, listed: bool) -> Result<(), String> {
+    let memory = Arc::new(MemoryGates::new());
+    let facts = compacted_facts(&memory, family, listed);
+    let answers = Answers::new(seed);
+    let live = open_live(&memory, Arc::clone(&facts), &answers, family, LIVE_MODEL).await?;
+    let (id, child_state) =
+        spawn_reopen_child(&memory, &facts, &live, family, "spawn-reply-1").await?;
+
+    let first_call = "send-thread-1";
+    put_uses(
+        &facts,
+        family,
+        &[(
+            first_call.to_owned(),
+            SEND,
+            json!({"agent_id": id, "message": "opening thread message"}),
+        )],
+    )
+    .await?;
+    let receipt1 = live
+        .registry
+        .send_message(
+            ROOT,
+            Some(first_call),
+            id,
+            nanocode_subagents::MessagePriority::Deferred,
+            nanocode_subagents::MessagePurpose::Coordinate,
+            None,
+            "opening thread message".to_owned(),
+        )
+        .await
+        .map_err(|error| format!("send {first_call}: {error}"))?;
+    put_live(
+        &facts,
+        ROOT,
+        Fact::EffectResult(EffectResult {
+            call_id: first_call.to_owned(),
+            output: Value::Inline(wired_output(
+                &serde_json::to_value(&receipt1)
+                    .map_err(|error| format!("encode {first_call} receipt: {error}"))?,
+            )?),
+            duration_ns: None,
+            status: None,
+            structured_result: None,
+            tool: None,
+        }),
+    )
+    .await?;
+    wait_child_settled(&memory, &child_state, 1).await?;
+
+    let followup_call = "send-thread-2";
+    let first_num: u64 = receipt1
+        .message_id
+        .to_string()
+        .parse()
+        .map_err(|error| format!("parse message id: {error}"))?;
+    let followup_id = nanocode_subagents::MessageId::new(first_num + 1);
+    put_uses(
+        &facts,
+        family,
+        &[(
+            followup_call.to_owned(),
+            SEND,
+            json!({
+                "agent_id": id,
+                "message": "follow up in thread",
+                "in_reply_to": receipt1.message_id
+            }),
+        )],
+    )
+    .await?;
+    put_live(
+        &facts,
+        ROOT,
+        Fact::EffectResult(EffectResult {
+            call_id: followup_call.to_owned(),
+            output: Value::Inline(wired_output(&json!({
+                "message_id": followup_id,
+                "thread_id": receipt1.thread_id,
+                "from": "root",
+                "to_agent_id": id,
+                "disposition": "queued"
+            }))?),
+            duration_ns: None,
+            status: None,
+            structured_result: None,
+            tool: None,
+        }),
+    )
+    .await?;
+    finish_root_turn(&facts, family).await?;
+    live.control
+        .close_all(ROOT)
+        .await
+        .map_err(|error| format!("close reply tree: {error}"))?;
+    drop(live);
+    drop(facts);
+
+    let reopened_facts = compacted_facts(&memory, family, listed);
+    let resumed = Answers::new(seed);
+    let live2 = open_live(&memory, reopened_facts, &resumed, family, LIVE_MODEL).await?;
+    nanocode_subagents::reopen_facts(&live2.root, &live2.registry, ROOT)
+        .await
+        .map_err(|error| format!("reopen undelivered in_reply_to ({family:?}): {error}"))?;
+    wait_child_settled(&memory, &child_state, 2).await?;
+    let receipt3 = live2
+        .registry
+        .send_message(
+            ROOT,
+            Some("send-thread-3"),
+            id,
+            nanocode_subagents::MessagePriority::Deferred,
+            nanocode_subagents::MessagePurpose::Coordinate,
+            Some(receipt1.message_id),
+            "post reopen follow up".to_owned(),
+        )
+        .await
+        .map_err(|error| format!("post-reopen in_reply_to send failed ({family:?}): {error}"))?;
+    if receipt3.thread_id != receipt1.thread_id {
+        return Err(format!(
+            "post-reopen follow up got thread {} instead of {} ({family:?})",
+            receipt3.thread_id, receipt1.thread_id
+        ));
+    }
+    wait_child_settled(&memory, &child_state, 3).await?;
+    live2
+        .control
+        .close_all(ROOT)
+        .await
+        .map_err(|error| format!("close reopened reply tree: {error}"))?;
+    Ok(())
+}
+
+async fn run_compacted_in_reply_to_reopen(
+    seed: u64,
+    family: Family,
+    listed: bool,
+) -> Result<(), String> {
+    let memory = Arc::new(MemoryGates::new());
+    let facts = compacted_facts(&memory, family, listed);
+    let answers = Answers::new(seed);
+    let live = open_live(&memory, Arc::clone(&facts), &answers, family, LIVE_MODEL).await?;
+    let (id, child_state) =
+        spawn_reopen_child(&memory, &facts, &live, family, "spawn-compacted-reply-1").await?;
+
+    let receipt1 = live
+        .registry
+        .send_message(
+            ROOT,
+            Some("send-compacted-1"),
+            id,
+            nanocode_subagents::MessagePriority::Deferred,
+            nanocode_subagents::MessagePurpose::Coordinate,
+            None,
+            "compacted opening message".to_owned(),
+        )
+        .await
+        .map_err(|error| format!("send compacted root message ({family:?}): {error}"))?;
+    wait_child_settled(&memory, &child_state, 1).await?;
+
+    let delivered_call = "send-compacted-2";
+    let receipt2 = live
+        .registry
+        .send_message(
+            ROOT,
+            Some(delivered_call),
+            id,
+            nanocode_subagents::MessagePriority::Deferred,
+            nanocode_subagents::MessagePurpose::Coordinate,
+            Some(receipt1.message_id),
+            "delivered follow up after compacted root message".to_owned(),
+        )
+        .await
+        .map_err(|error| format!("send {delivered_call} ({family:?}): {error}"))?;
+    wait_child_settled(&memory, &child_state, 2).await?;
+
+    let delivered_num: u64 = receipt2
+        .message_id
+        .to_string()
+        .parse()
+        .map_err(|error| format!("parse delivered message id: {error}"))?;
+    let undelivered_id = nanocode_subagents::MessageId::new(delivered_num + 1);
+    let undelivered_call = "send-compacted-3";
+
+    put_uses(
+        &facts,
+        family,
+        &[
+            (
+                delivered_call.to_owned(),
+                SEND,
+                json!({
+                    "agent_id": id,
+                    "message": "delivered follow up after compacted root message",
+                    "in_reply_to": receipt1.message_id
+                }),
+            ),
+            (
+                undelivered_call.to_owned(),
+                SEND,
+                json!({
+                    "agent_id": id,
+                    "message": "undelivered follow up on delivered message",
+                    "in_reply_to": receipt2.message_id
+                }),
+            ),
+        ],
+    )
+    .await?;
+    put_live(
+        &facts,
+        ROOT,
+        Fact::EffectResult(EffectResult {
+            call_id: delivered_call.to_owned(),
+            output: Value::Inline(wired_output(
+                &serde_json::to_value(&receipt2)
+                    .map_err(|error| format!("encode {delivered_call} receipt: {error}"))?,
+            )?),
+            duration_ns: None,
+            status: None,
+            structured_result: None,
+            tool: None,
+        }),
+    )
+    .await?;
+    put_live(
+        &facts,
+        ROOT,
+        Fact::EffectResult(EffectResult {
+            call_id: undelivered_call.to_owned(),
+            output: Value::Inline(wired_output(&json!({
+                "message_id": undelivered_id,
+                "thread_id": receipt1.thread_id,
+                "from": "root",
+                "to_agent_id": id,
+                "disposition": "queued"
+            }))?),
+            duration_ns: None,
+            status: None,
+            structured_result: None,
+            tool: None,
+        }),
+    )
+    .await?;
+
+    finish_root_turn(&facts, family).await?;
+    live.control
+        .close_all(ROOT)
+        .await
+        .map_err(|error| format!("close compacted reply tree: {error}"))?;
+    drop(live);
+    drop(facts);
+
+    let reopened_facts = compacted_facts(&memory, family, listed);
+    let resumed = Answers::new(seed);
+    let live2 = open_live(&memory, reopened_facts, &resumed, family, LIVE_MODEL).await?;
+    nanocode_subagents::reopen_facts(&live2.root, &live2.registry, ROOT)
+        .await
+        .map_err(|error| {
+            format!("reopen compacted-ancestor in_reply_to ({family:?}): {error}")
+        })?;
+    wait_child_settled(&memory, &child_state, 3).await?;
+    let receipt4 = live2
+        .registry
+        .send_message(
+            ROOT,
+            Some("send-compacted-4"),
+            id,
+            nanocode_subagents::MessagePriority::Deferred,
+            nanocode_subagents::MessagePurpose::Coordinate,
+            Some(receipt2.message_id),
+            "post compacted reopen follow up".to_owned(),
+        )
+        .await
+        .map_err(|error| {
+            format!("post compacted reopen in_reply_to send failed ({family:?}): {error}")
+        })?;
+    if receipt4.thread_id != receipt1.thread_id {
+        return Err(format!(
+            "compacted reopen follow up got thread {} instead of {} ({family:?})",
+            receipt4.thread_id, receipt1.thread_id
+        ));
+    }
+    wait_child_settled(&memory, &child_state, 4).await?;
+    live2
+        .control
+        .close_all(ROOT)
+        .await
+        .map_err(|error| format!("close reopened compacted reply tree: {error}"))?;
+    Ok(())
+}
+
+fn reopen_send_bugs_scenario(run: &mut Run, plan: &Plan) -> Result<(), String> {
+    let clock = Clock::new();
+    for family in [Family::Codex, Family::Gemini, Family::Claude] {
+        finished(
+            &format!("reopening refused send {family:?} facts-only tree"),
+            crate::host::entered(run.seed, &clock, || {
+                epoch(
+                    run.seed,
+                    &clock,
+                    run_refused_send_reopen(run.seed, family, plan.listed),
+                )
+            }),
+        )?;
+        finished(
+            &format!("reopening undelivered in_reply_to {family:?} facts-only tree"),
+            crate::host::entered(run.seed, &clock, || {
+                epoch(
+                    run.seed,
+                    &clock,
+                    run_in_reply_to_reopen(run.seed, family, plan.listed),
+                )
+            }),
+        )?;
+        finished(
+            &format!("reopening compacted-ancestor in_reply_to {family:?} facts-only tree"),
+            crate::host::entered(run.seed, &clock, || {
+                epoch(
+                    run.seed,
+                    &clock,
+                    run_compacted_in_reply_to_reopen(run.seed, family, plan.listed),
+                )
+            }),
+        )?;
+    }
+    run.cover("subagents_refused_send_reopen");
+    run.cover("subagents_in_reply_to_reopen");
+    run.cover("subagents_compacted_in_reply_to_reopen");
     Ok(())
 }

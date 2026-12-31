@@ -4123,6 +4123,48 @@ impl Registry {
             .await;
     }
 
+    #[allow(clippy::too_many_arguments)]
+    pub(crate) async fn restore_fact_message(
+        &self,
+        session_id: &str,
+        id: MessageId,
+        thread_id: Option<ThreadId>,
+        to: AgentId,
+        priority: MessagePriority,
+        purpose: MessagePurpose,
+        in_reply_to: Option<MessageId>,
+        body: String,
+    ) {
+        if crate::sim::mutated(crate::sim::Mutation::FactsMessageThreadsSkipped) {
+            return;
+        }
+        let session = session_id.to_owned();
+        self.state
+            .call(move |state| {
+                let root = state.root_session_id(&session).to_owned();
+                let Some(scope) = state.scopes.get_mut(&root) else {
+                    return;
+                };
+                let from = scope
+                    .topology
+                    .agent_for_session(&session)
+                    .map_or(MessageSender::Root, |agent_id| MessageSender::Agent {
+                        agent_id,
+                    });
+                scope.messages.restore_fact_message(
+                    id,
+                    thread_id,
+                    from,
+                    to,
+                    priority,
+                    purpose,
+                    in_reply_to,
+                    body,
+                );
+            })
+            .await;
+    }
+
     pub(crate) fn facts_reopened(&self, root_session_id: &str, tree: &crate::facts::Tree) {
         let delivered = Arc::new(tree.delivered.clone());
         let open: Vec<(String, (String, serde_json::Value))> = tree

@@ -234,6 +234,40 @@ impl MessageThreads {
         self.remove_pending(id);
     }
 
+    #[allow(clippy::too_many_arguments)]
+    pub(super) fn restore_fact_message(
+        &mut self,
+        id: MessageId,
+        thread_id: Option<ThreadId>,
+        from: MessageSender,
+        to: AgentId,
+        priority: MessagePriority,
+        purpose: MessagePurpose,
+        in_reply_to: Option<MessageId>,
+        body: String,
+    ) {
+        self.reserve(id.value());
+        if self.thread_by_message.contains_key(&id) {
+            return;
+        }
+        let thread_id = thread_id
+            .or_else(|| {
+                in_reply_to.and_then(|previous| self.thread_by_message.get(&previous).copied())
+            })
+            .unwrap_or_else(|| ThreadId::for_message(id));
+        let _ = self.commit(AgentMessage {
+            id,
+            thread_id,
+            from,
+            to,
+            priority,
+            purpose,
+            in_reply_to,
+            body,
+        });
+        self.mark_terminal(id);
+    }
+
     pub(super) fn thread_for_message(&self, id: MessageId) -> Option<AgentThread> {
         self.thread_by_message
             .get(&id)
